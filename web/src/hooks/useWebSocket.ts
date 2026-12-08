@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, useCallback } from 'react';
-import type { SyncMessage, CRDTChar } from '../types/crdt';
+import type { SyncMessage, CRDTChar } from '../types/crdt.ts';
+import { shouldIgnoreRemoteMessage } from '../core/syncOps.ts';
 
 export function useWebSocket(localSiteId: string, roomId:string,displayName:string,onRemoteMessage:(msg:SyncMessage)=>void) {
   const ws = useRef<WebSocket | null>(null);
@@ -11,52 +12,56 @@ export function useWebSocket(localSiteId: string, roomId:string,displayName:stri
   },[onRemoteMessage]);
   useEffect(() => {
     const backendUrl = import.meta.env.VITE_WS_URL || 'ws://localhost:8080';
+    let isDisposed = false;
+    const socket = new WebSocket(`${backendUrl}/ws/${roomId}?siteId=${localSiteId}&name=${encodeURIComponent(displayName)}`);
+    ws.current = socket;
 
-    ws.current = new WebSocket(`${backendUrl}/ws/${roomId}?siteId=${localSiteId}&name=${encodeURIComponent(displayName)}`);
-    
-    let hearbeatInterval: ReturnType<typeof setInterval>;
-    ws.current.onopen = () => {
+    let heartbeatInterval: ReturnType<typeof setInterval> | undefined;
+
+    socket.onopen = () => {
+      if (isDisposed || ws.current !== socket) return;
       console.log('Connected to SyncEngine Hub');
       setIsConnected(true);
-    };
 
-    ws.current.onopen=()=>{
-      console.log('Connected to SyncEngine Hub');
-      setIsConnected(true);
-
-      hearbeatInterval=setInterval(() => {
-        if(ws.current?.readyState===WebSocket.OPEN){
-          ws.current.send(JSON.stringify({
-            type:'heartbeat',
-            senderId:localSiteId,
-            displayName:displayName
+      heartbeatInterval = setInterval(() => {
+        if (socket.readyState === WebSocket.OPEN) {
+          socket.send(JSON.stringify({
+            type: 'heartbeat',
+            senderId: localSiteId,
+            displayName: displayName
           }));
         }
-      },5000);
-    }
-    ws.current.onclose = () => {
-      console.log('Disconnected from SyncEngine Hub');
-      setIsConnected(false);
-      clearInterval(hearbeatInterval);
+      }, 5000);
     };
 
-    ws.current.onmessage = (event) => {
+    socket.onclose = () => {
+      if (heartbeatInterval) clearInterval(heartbeatInterval);
+      if (isDisposed || ws.current !== socket) return;
+      console.log('Disconnected from SyncEngine Hub');
+      setIsConnected(false);
+    };
+
+    socket.onmessage = (event) => {
+      if (isDisposed || ws.current !== socket) return;
       const message: SyncMessage = JSON.parse(event.data);
 
-      if (message.type === 'init' ) {
-        setInitialDoc(message.fullDoc|| []);
+      if (message.type === 'init') {
+        setInitialDoc(message.fullDoc || []);
         return;
       }
 
-      if(message.type!=='presence_state' && message.senderId===localSiteId) return 
-
+      if (shouldIgnoreRemoteMessage(message, localSiteId)) return;
 
       callbackRef.current(message);
     };
 
     return () => {
-      clearInterval(hearbeatInterval);
-      ws.current?.close();
+      isDisposed = true;
+      if (heartbeatInterval) clearInterval(heartbeatInterval);
+      socket.close();
+      if (ws.current === socket) {
+        ws.current = null;
+      }
     };
   }, [localSiteId,roomId,displayName]);
 

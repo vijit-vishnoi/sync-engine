@@ -1,9 +1,23 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
-import Editor from '@monaco-editor/react';
+import Editor, { type OnMount, type OnChange, type Monaco } from '@monaco-editor/react';
 import { useWebSocket } from './hooks/useWebSocket';
 import { CRDTEngine } from './core/engine';
+import {
+  applyMonacoChanges,
+  applyRemoteSyncMessage,
+  coalescePendingOps,
+  isDocumentMutationMessage,
+  shouldIgnoreRemoteMessage,
+  type PendingSyncOp,
+} from './core/syncOps';
 import { useRoom } from './context/RoomContext';
-import type { SyncMessage,CRDTChar } from './types/crdt';
+import type { SyncMessage } from './types/crdt';
+
+type MonacoEditor = Parameters<OnMount>[0];
+type MonacoTextModel = NonNullable<ReturnType<MonacoEditor['getModel']>>;
+type MonacoDecorations = ReturnType<MonacoEditor['createDecorationsCollection']>;
+type MonacoContentChangedEvent = Parameters<OnChange>[1];
+type MonacoCursorChangedEvent = Parameters<Parameters<MonacoEditor['onDidChangeCursorPosition']>[0]>[0];
 
 const generateId = () => crypto.randomUUID();
 
@@ -21,14 +35,15 @@ const getMonacoLanguage = (id: number) => {
 };
 export function EditorArea() {
   const { roomId, displayName, leaveRoom } = useRoom();
-  const insertBufferRef = useRef<CRDTChar[]>([]);
-  const deleteBufferRef = useRef<CRDTChar[]>([]);
+  const pendingOpsRef = useRef<PendingSyncOp[]>([]);
+  const pendingRemoteOpsRef = useRef<SyncMessage[]>([]);
   const flushTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [siteId] = useState(generateId());
   const engineRef = useRef<CRDTEngine | null>(null);
-  const monacoRef = useRef<any>(null);
+  const monacoRef = useRef<MonacoEditor | null>(null);
+  const monacoApiRef = useRef<Monaco | null>(null);
   const isRemoteUpdate = useRef(false);
-  const remoteCursorsRef=useRef<{[key:string]:any}>({});
+  const remoteCursorsRef = useRef<{ [key: string]: MonacoDecorations }>({});
 
   const [terminalOutput, setTerminalOutput] = useState<string>("");
   const [isExecuting, setIsExecuting] = useState<boolean>(false);
@@ -48,8 +63,97 @@ export function EditorArea() {
     }
   };
   const [activeUsers,setActiveUsers]=useState<{[key:string]:{name:string}}>({});
+
+  const assertCRDTInvariant = useCallback((engine: CRDTEngine, model: MonacoTextModel | null, context: string) => {
+    if (!import.meta.env.DEV || !model) return;
+    const crdtText = engine.toString();
+    const editorText = model.getValue();
+    if (crdtText !== editorText) {
+      console.error(`[CRDT Invariant Violation] (${context})`, {
+        crdtLength: crdtText.length,
+        editorLength: editorText.length,
+        crdtText,
+        editorText,
+      });
+    }
+  }, []);
+
+  const applyRemoteEditsToModel = useCallback((engine: CRDTEngine, editor: MonacoEditor, remoteOperation: SyncMessage) => {
+    const model = editor.getModel();
+    if (!model) return;
+
+    const edits = applyRemoteSyncMessage(engine, remoteOperation, siteId);
+    if (edits.length === 0) return;
+
+    isRemoteUpdate.current = true;
+    try {
+      for (const edit of edits) {
+        if (edit.kind === 'insert') {
+          const pos = model.getPositionAt(edit.index);
+          model.applyEdits([{
+            range: {
+              startLineNumber: pos.lineNumber,
+              startColumn: pos.column,
+              endLineNumber: pos.lineNumber,
+              endColumn: pos.column,
+            },
+            text: edit.text,
+            forceMoveMarkers: true,
+          }], false);
+        } else {
+          const startPos = model.getPositionAt(edit.index);
+          const endPos = model.getPositionAt(edit.index + 1);
+          model.applyEdits([{
+            range: {
+              startLineNumber: startPos.lineNumber,
+              startColumn: startPos.column,
+              endLineNumber: endPos.lineNumber,
+              endColumn: endPos.column,
+            },
+            text: '',
+          }], false);
+        }
+      }
+    } finally {
+      isRemoteUpdate.current = false;
+    }
+
+    assertCRDTInvariant(engine, model, `remote:${remoteOperation.type}`);
+  }, [siteId, assertCRDTInvariant]);
+
+  const drainPendingRemoteOps = useCallback((engine: CRDTEngine, editor: MonacoEditor) => {
+    if (pendingRemoteOpsRef.current.length === 0) return;
+    const queued = pendingRemoteOpsRef.current;
+    pendingRemoteOpsRef.current = [];
+    for (const op of queued) {
+      applyRemoteEditsToModel(engine, editor, op);
+    }
+  }, [applyRemoteEditsToModel]);
+
+  const syncModelToEngine = useCallback((engine: CRDTEngine, editor: MonacoEditor) => {
+    const model = editor.getModel();
+    if (!model) return;
+
+    const lfEOL = monacoApiRef.current?.editor.EndOfLineSequence.LF ?? 0;
+    const text = engine.toString();
+    isRemoteUpdate.current = true;
+    try {
+      if (model.getValue() !== text) {
+        editor.setValue(text);
+      }
+      model.setEOL(lfEOL);
+    } finally {
+      isRemoteUpdate.current = false;
+    }
+
+    drainPendingRemoteOps(engine, editor);
+    assertCRDTInvariant(engine, model, 'init');
+  }, [drainPendingRemoteOps, assertCRDTInvariant]);
+
   const handleRemoteMessage = useCallback((remoteOperation: SyncMessage) => {
-    if (!remoteOperation ) return;
+    if (!remoteOperation) return;
+    if (shouldIgnoreRemoteMessage(remoteOperation, siteId)) return;
+
     if(remoteOperation.type==='presence_state' && remoteOperation.activeUsers){
       const newUsersObj:{[key:string]:{name:string}}={};
       Object.entries(remoteOperation.activeUsers).forEach(([id,name])=>{
@@ -60,190 +164,138 @@ export function EditorArea() {
       setActiveUsers(newUsersObj);
       return;
     }
-    if(!engineRef.current || !monacoRef.current) return 
-    const engine = engineRef.current;
-    const editor = monacoRef.current;
-    const model = editor.getModel();
-    
-    isRemoteUpdate.current = true;
-    try {
-      if (remoteOperation.type === 'insert' && remoteOperation.char) {
-        const index = engine.remoteInsert(remoteOperation.char);
-        const pos = model.getPositionAt(index);
-        const text = String.fromCharCode(remoteOperation.char.value);
 
-        editor.executeEdits("remote", [{
-          range: { startLineNumber: pos.lineNumber, startColumn: pos.column, endLineNumber: pos.lineNumber, endColumn: pos.column },
-          text: text,
-          forceMoveMarkers: true
-        }]);
-      } else if (remoteOperation.type === 'delete' && remoteOperation.char) {
-        const index = engine.remoteDelete(remoteOperation.char);
-        if (index !== -1) {
-          const startPos = model.getPositionAt(index);
-          const endPos = model.getPositionAt(index + 1);
-
-          editor.executeEdits("remote", [{
-            range: { startLineNumber: startPos.lineNumber, startColumn: startPos.column, endLineNumber: endPos.lineNumber, endColumn: endPos.column },
-            text: ""
-          }]);
-        }
-      } else if(remoteOperation.type==='cursor'){
-            const {lineNumber,column,senderId,displayName:senderName}=remoteOperation;
-            if(!lineNumber || !column || !senderId) return ;
-            let hash=0;
-            for(let i=0;i<senderId.length;i++){
-                hash=senderId.charCodeAt(i)+((hash<<5)-hash);
-            }
-            const colorIndex=Math.abs(hash)%5;
-            if (!remoteCursorsRef.current[senderId]){
-                remoteCursorsRef.current[senderId]=editor.createDecorationsCollection([]);
-            }
-            remoteCursorsRef.current[senderId].set([{
-                range:{startLineNumber:lineNumber,startColumn:column,endLineNumber:lineNumber,
-                endColumn:column+1},
-                options:{
-                    className:`remote-cursor-bar cursor-color-${colorIndex}`,
-                    after:{
-                        content:`${senderName}`,
-                        inlineClassName:`remote-cursor-name-flag flag-color-${colorIndex}`
-                    }
-                }
-            }])
-        }
-        else if(remoteOperation.type==='terminal_output'){
-          setIsExecuting(false);
-          setTerminalOutput(remoteOperation.output ||"Execution finished.");
-      } 
-      else if (remoteOperation.type === 'insert_batch' && remoteOperation.chars) {
-        remoteOperation.chars.forEach(char => {
-          const idx = engine.remoteInsert(char);
-          const pos = model.getPositionAt(idx);
-          editor.executeEdits("remote", [{
-            range: { startLineNumber: pos.lineNumber, startColumn: pos.column, endLineNumber: pos.lineNumber, endColumn: pos.column },
-            text: String.fromCharCode(char.value),
-            forceMoveMarkers: true
-          }]);
-        });
-      }
-      else if (remoteOperation.type === 'delete_batch' && remoteOperation.chars) {
-        remoteOperation.chars.forEach(char => {
-          const idx = engine.remoteDelete(char);
-          if (idx !== -1) {
-            const startPos = model.getPositionAt(idx);
-            const endPos = model.getPositionAt(idx + 1);
-            editor.executeEdits("remote", [{
-              range: { startLineNumber: startPos.lineNumber, startColumn: startPos.column, endLineNumber: endPos.lineNumber, endColumn: endPos.column },
-              text: ""
-            }]);
-          }
-        });
-      }
-    }finally {
-      isRemoteUpdate.current = false;
+    if(remoteOperation.type==='terminal_output'){
+      setIsExecuting(false);
+      setTerminalOutput(remoteOperation.output ||"Execution finished.");
+      return;
     }
-  }, [siteId]);
+
+    if(!engineRef.current || !monacoRef.current) {
+      if (isDocumentMutationMessage(remoteOperation)) {
+        pendingRemoteOpsRef.current.push(remoteOperation);
+      }
+      return;
+    }
+
+    if(remoteOperation.type==='cursor'){
+      const {lineNumber,column,senderId,displayName:senderName}=remoteOperation;
+      if(!lineNumber || !column || !senderId) return ;
+      const editor = monacoRef.current;
+      let hash=0;
+      for(let i=0;i<senderId.length;i++){
+        hash=senderId.charCodeAt(i)+((hash<<5)-hash);
+      }
+      const colorIndex=Math.abs(hash)%5;
+      if (!remoteCursorsRef.current[senderId]){
+        remoteCursorsRef.current[senderId]=editor.createDecorationsCollection([]);
+      }
+      remoteCursorsRef.current[senderId].set([{
+        range:{startLineNumber:lineNumber,startColumn:column,endLineNumber:lineNumber,
+        endColumn:column+1},
+        options:{
+          className:`remote-cursor-bar cursor-color-${colorIndex}`,
+          after:{
+            content:`${senderName}`,
+            inlineClassName:`remote-cursor-name-flag flag-color-${colorIndex}`
+          }
+        }
+      }]);
+      return;
+    }
+
+    applyRemoteEditsToModel(engineRef.current, monacoRef.current, remoteOperation);
+  }, [siteId, applyRemoteEditsToModel]);
   const { isConnected, initialDoc, broadcastOperation, broadcastBatchOperation, broadcastCursor, broadcastExecute } = useWebSocket(siteId, roomId!, displayName, handleRemoteMessage);
 
 
   useEffect(() => {
     return () => {
       if (cooldownTimerRef.current) clearInterval(cooldownTimerRef.current);
+      if (flushTimeoutRef.current) clearTimeout(flushTimeoutRef.current);
     };
   }, []);
   useEffect(() => {
     if (!engineRef.current && initialDoc !== null) {
       console.log("Initializing CRDT Engine with server state...");
-      engineRef.current = new CRDTEngine(siteId, initialDoc);
-      if (monacoRef.current && initialDoc.length > 0) {
-        const text = initialDoc.map(char => String.fromCharCode(char.value)).join('');
-        isRemoteUpdate.current = true;
-        try {
-          monacoRef.current.setValue(text);
-        } finally {
-          isRemoteUpdate.current = false;
-        }
+      const engine = new CRDTEngine(siteId, initialDoc);
+      engineRef.current = engine;
+      if (monacoRef.current) {
+        syncModelToEngine(engine, monacoRef.current);
       }
     }
-  }, [initialDoc, siteId]);
+  }, [initialDoc, siteId, syncModelToEngine]);
 
   const flushBuffers = useCallback(() => {
-    if (insertBufferRef.current.length > 0) {
-      if (insertBufferRef.current.length === 1) {
-        broadcastOperation('insert', insertBufferRef.current[0]);
-      } else {
-        broadcastBatchOperation('insert_batch', [...insertBufferRef.current]);
-      }
-      insertBufferRef.current = []; 
+    if (flushTimeoutRef.current) {
+      clearTimeout(flushTimeoutRef.current);
+      flushTimeoutRef.current = null;
     }
-    
-    if (deleteBufferRef.current.length > 0) {
-      if (deleteBufferRef.current.length === 1) {
-        broadcastOperation('delete', deleteBufferRef.current[0]);
+
+    if (pendingOpsRef.current.length === 0) return;
+
+    const batches = coalescePendingOps(pendingOpsRef.current);
+    pendingOpsRef.current = [];
+
+    for (const batch of batches) {
+      if (batch.type === 'insert' || batch.type === 'delete') {
+        broadcastOperation(batch.type, batch.char);
       } else {
-        broadcastBatchOperation('delete_batch', [...deleteBufferRef.current]);
+        broadcastBatchOperation(batch.type, batch.chars);
       }
-      deleteBufferRef.current = []; 
     }
-    
-    flushTimeoutRef.current = null;
   }, [broadcastOperation, broadcastBatchOperation]);
 
-  const handleEditorDidMount = (editor: any) => {
+  const handleEditorDidMount: OnMount = (editor, monaco) => {
     monacoRef.current = editor;
-    editor.getModel().setEOL(0); 
+    monacoApiRef.current = monaco;
+    const model = editor.getModel();
+    const lfEOL = monaco.editor.EndOfLineSequence.LF;
 
-    if (engineRef.current && engineRef.current.document.length > 0) {
-      const text = engineRef.current.document.map(char => String.fromCharCode(char.value)).join('');
+    if (engineRef.current) {
+      syncModelToEngine(engineRef.current, editor);
+    } else if (model) {
       isRemoteUpdate.current = true;
       try {
-        editor.setValue(text);
+        model.setEOL(lfEOL);
       } finally {
         isRemoteUpdate.current = false;
       }
     }
 
-    editor.onDidChangeModelContent((event: any) => {
-      if (isRemoteUpdate.current) return;
-      
+    editor.onDidChangeModelContent((event: MonacoContentChangedEvent) => {
+      if (isRemoteUpdate.current || event.isFlush) return;
+
+      const currentModel = editor.getModel();
+      if (event.isEolChange) {
+        if (currentModel && currentModel.getEOL() !== '\n') {
+          isRemoteUpdate.current = true;
+          try {
+            currentModel.setEOL(lfEOL);
+          } finally {
+            isRemoteUpdate.current = false;
+          }
+        }
+        return;
+      }
+
       const engine = engineRef.current;
-      if (!engine) return;
+      if (!engine || !currentModel) return;
 
-      event.changes.forEach((change: any) => {
-        const index = change.rangeOffset;
-        const text = change.text.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-        const length = change.rangeLength;
-        
-        if (length > 0) {
-          for (let i = 0; i < length; i++) {
-            const deleteChar = engine.localDelete(index);
-            if (deleteChar) deleteBufferRef.current.push(deleteChar);
-          }
-          
-          if (!flushTimeoutRef.current) {
-            flushTimeoutRef.current = setTimeout(flushBuffers, 50); 
-          }
+      const ops = applyMonacoChanges(engine, event.changes);
+      if (ops.length > 0) {
+        pendingOpsRef.current.push(...ops);
+        if (!flushTimeoutRef.current) {
+          flushTimeoutRef.current = setTimeout(flushBuffers, 50);
         }
-        if (text.length > 0) {
-          let currentInsertIndex = index;
-          
-          for (let i = 0; i < text.length; i++) {
-            const charValue = text.charCodeAt(i);
-            let newChar = engine.localInsert(currentInsertIndex, charValue);
-            insertBufferRef.current.push(newChar);
-            currentInsertIndex++;
-          }
+      }
 
-          if (!flushTimeoutRef.current) {
-            flushTimeoutRef.current = setTimeout(flushBuffers, 50); 
-          }
-        }
-      });
+      assertCRDTInvariant(engine, currentModel, 'local');
     });
 
-    editor.onDidChangeCursorPosition((e:any)=>{
-      if(!isRemoteUpdate.current){
-        broadcastCursor(e.position.lineNumber,e.position.column,displayName);
+    editor.onDidChangeCursorPosition((e: MonacoCursorChangedEvent) => {
+      if (!isRemoteUpdate.current) {
+        broadcastCursor(e.position.lineNumber, e.position.column, displayName);
       }
     });
   };

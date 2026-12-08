@@ -5,10 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
-	"os"
 	"strings"
 	"time"
-	"crypto/tls"
+
 	"github.com/gorilla/websocket"
 	"github.com/redis/go-redis/v9"
 	"github.com/vijit-vishnoi/internal/crdt"
@@ -59,21 +58,7 @@ type MongoDocument struct{
 	Chars []crdt.Char `bson:"chars"`
 }
 
-func NewHub(collection *mongo.Collection,roomId string,exec executor.CodeExecutor) *Hub{
-	redisAddr := os.Getenv("REDIS_URL")
-    if redisAddr == "" {
-        redisAddr = "127.0.0.1:6379" 
-    }
-    
-    redisPassword := os.Getenv("REDIS_PASSWORD")
-
-    rdb := redis.NewClient(&redis.Options{
-        Addr:     redisAddr,
-        Password: redisPassword,
-		TLSConfig: &tls.Config{
-            MinVersion: tls.VersionTLS12,
-        },
-    })
+func NewHub(collection *mongo.Collection, roomId string, exec executor.CodeExecutor, redisClient *redis.Client) *Hub {
 	h:=&Hub{
 		register: make(chan *Client),
 		unregister: make(chan *Client),
@@ -84,7 +69,7 @@ func NewHub(collection *mongo.Collection,roomId string,exec executor.CodeExecuto
 		collection: collection,
 		roomId: roomId,
 		executor:exec,
-		redisClient: rdb,
+		redisClient: redisClient,
 		ctx: context.Background(),
 	}
 	h.loadDocument()
@@ -139,10 +124,10 @@ func (h *Hub)Run(){
 			if err==nil{
 				client.send<-initBytes
 			}
-			if client.SiteID!=""{
-				member:=client.SiteID+"|"+client.DisplayName
-				h.redisClient.ZAdd(h.ctx,"room_users:"+h.roomId,redis.Z{
-					Score:float64(time.Now().Unix()),
+			if client.SiteID != "" {
+				member := client.SiteID + "|" + client.DisplayName
+				h.redisClient.ZAdd(h.ctx, "room_presence:"+h.roomId, redis.Z{
+					Score:  float64(time.Now().Unix()),
 					Member: member,
 				})
 			}
@@ -151,9 +136,9 @@ func (h *Hub)Run(){
 			if _,ok:=h.clients[client];ok{
 				delete(h.clients,client)
 				close(client.send)
-				if client.SiteID!=""{
-					member:=client.SiteID+"|"+client.DisplayName
-					h.redisClient.ZRem(h.ctx,"room_users:"+h.roomId,member)
+				if client.SiteID != "" {
+					member := client.SiteID + "|" + client.DisplayName
+					h.redisClient.ZRem(h.ctx, "room_presence:"+h.roomId, member)
 				}
 				h.publishPresenceState()
 			}
@@ -170,34 +155,41 @@ func (h *Hub)Run(){
                     })
                     continue 
                 }
-				if syncMsg.Type=="execute"{
-					if time.Since(h.LastExuecution)<2*time.Second{
-						errMssg:=SyncMessage{
-							Type:"terminal_output",
-							Output:"System: Cooldown active. Please wait 2 seconds before running again.",
+				if syncMsg.Type == "execute" {
+					if time.Since(h.LastExuecution) < 2*time.Second {
+						errMssg := SyncMessage{
+							Type:   "terminal_output",
+							Output: "System: Cooldown active. Please wait 2 seconds before running again.",
 						}
-						errBytes,marshalErr:=json.Marshal(errMssg)
-						if marshalErr==nil{
-							h.redisClient.Publish(h.ctx, "room:"+h.roomId, errBytes)
+					if errBytes, marshalErr := json.Marshal(errMssg); marshalErr == nil {
+						h.redisClient.Publish(h.ctx, "room:"+h.roomId, errBytes)
+					}
+					continue
+				}
+
+				h.LastExuecution = time.Now()
+
+				codeString := h.document.ToString()
+				langID := syncMsg.LanguageID
+
+				go func(code string, languageID int) {
+					result, err := h.executor.Execute(code, languageID)
+					if err != nil {
+						log.Println("Execution error:", err)
+						if result == "" {
+							result = "System: Execution failed."
 						}
-						continue
 					}
-					h.LastExuecution=time.Now()
-					codeString:=h.document.ToString()
-					result,err:=h.executor.Execute(codeString,syncMsg.LanguageID)
-					if err!=nil{
-						fmt.Println(err)
-					}
-					outputMsg:=SyncMessage{
-						Type:"terminal_output",
+					outputMsg := SyncMessage{
+						Type:   "terminal_output",
 						Output: result,
 					}
-					outputBytes,marshalErr:=json.Marshal(outputMsg)
-					if marshalErr==nil{
-						h.redisClient.Publish(h.ctx,"room:"+h.roomId,outputBytes)
-					}		
-			}else{
-				h.redisClient.Publish(h.ctx,"room:"+h.roomId,message)
+					if outputBytes, marshalErr := json.Marshal(outputMsg); marshalErr == nil {
+						h.redisClient.Publish(h.ctx, "room:"+h.roomId, outputBytes)
+					}
+				}(codeString, langID)
+			} else {
+				h.redisClient.Publish(h.ctx, "room:"+h.roomId, message)
 			}
 		} else{
 			log.Println("Error parsing message:",err)
