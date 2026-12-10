@@ -3,6 +3,7 @@ package crdt
 import (
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode/utf16"
 )
@@ -20,15 +21,37 @@ type Char struct {
 type Document struct {
 	Chars   []Char `json:"chars"`
 	deleted map[string]struct{}
+	siteId  string
+	opSeq   int
 }
 
-func positionKey(pos []Identifier) string {
+func NewDocument(siteId string, initial []Char) *Document {
+	doc := &Document{
+		siteId: siteId,
+	}
+	doc.Hydrate(initial)
+	return doc
+}
+
+func utf16Len(s string) int {
+	n := 0
+	for _, r := range s {
+		if r >= 0x10000 {
+			n += 2
+		} else {
+			n++
+		}
+	}
+	return n
+}
+
+func PositionKey(pos []Identifier) string {
 	var sb strings.Builder
 	for i, id := range pos {
 		if i > 0 {
 			sb.WriteByte('|')
 		}
-		fmt.Fprintf(&sb, "%d@%d:%s", id.Digit, len(id.SiteId), id.SiteId)
+		fmt.Fprintf(&sb, "%d@%d:%s", id.Digit, utf16Len(id.SiteId), id.SiteId)
 	}
 	return sb.String()
 }
@@ -39,9 +62,37 @@ func (doc *Document) ensureDeletedMap() {
 	}
 }
 
+func (doc *Document) advanceOpSeqForPosition(pos []Identifier) {
+	if doc.siteId == "" {
+		return
+	}
+	prefix := doc.siteId + ":"
+	for _, id := range pos {
+		if !strings.HasPrefix(id.SiteId, prefix) {
+			continue
+		}
+		suffix := strings.TrimPrefix(id.SiteId, prefix)
+		seq, err := strconv.Atoi(suffix)
+		if err == nil && seq >= 0 && strconv.Itoa(seq) == suffix && seq+1 > doc.opSeq {
+			doc.opSeq = seq + 1
+		}
+	}
+}
+
+func (doc *Document) Hydrate(chars []Char) {
+	doc.Chars = make([]Char, 0, len(chars))
+	doc.deleted = make(map[string]struct{})
+	doc.opSeq = 0
+	for _, char := range chars {
+		doc.Insert(char)
+	}
+}
+
 func (doc *Document) Insert(char Char) {
 	doc.ensureDeletedMap()
-	key := positionKey(char.Position)
+	doc.advanceOpSeqForPosition(char.Position)
+
+	key := PositionKey(char.Position)
 	if _, wasDeleted := doc.deleted[key]; wasDeleted {
 		return
 	}
@@ -57,7 +108,7 @@ func (doc *Document) Insert(char Char) {
 
 func (doc *Document) Delete(char Char) {
 	doc.ensureDeletedMap()
-	doc.deleted[positionKey(char.Position)] = struct{}{}
+	doc.deleted[PositionKey(char.Position)] = struct{}{}
 
 	index := sort.Search(len(doc.Chars), func(i int) bool {
 		return ComparePosition(doc.Chars[i].Position, char.Position) >= 0
@@ -65,6 +116,52 @@ func (doc *Document) Delete(char Char) {
 	if index < len(doc.Chars) && ComparePosition(doc.Chars[index].Position, char.Position) == 0 {
 		doc.Chars = append(doc.Chars[:index], doc.Chars[index+1:]...)
 	}
+}
+
+func (doc *Document) LocalInsert(index int, value rune) Char {
+	doc.ensureDeletedMap()
+	safeIndex := index
+	if safeIndex < 0 {
+		safeIndex = 0
+	} else if safeIndex > len(doc.Chars) {
+		safeIndex = len(doc.Chars)
+	}
+
+	var pos1, pos2 []Identifier
+	if safeIndex-1 >= 0 {
+		pos1 = doc.Chars[safeIndex-1].Position
+	}
+	if safeIndex < len(doc.Chars) {
+		pos2 = doc.Chars[safeIndex].Position
+	}
+
+	var newPos []Identifier
+	for {
+		opSiteId := fmt.Sprintf("%s:%d", doc.siteId, doc.opSeq)
+		doc.opSeq++
+		newPos = GeneratePositionBetween(pos1, pos2, opSiteId)
+		if _, wasDeleted := doc.deleted[PositionKey(newPos)]; !wasDeleted {
+			break
+		}
+	}
+
+	newChar := Char{
+		Value:    value,
+		Position: newPos,
+	}
+	doc.Chars = append(doc.Chars[:safeIndex], append([]Char{newChar}, doc.Chars[safeIndex:]...)...)
+	return newChar
+}
+
+func (doc *Document) LocalDelete(index int) (Char, bool) {
+	if index < 0 || index >= len(doc.Chars) {
+		return Char{}, false
+	}
+	doc.ensureDeletedMap()
+	ch := doc.Chars[index]
+	doc.deleted[PositionKey(ch.Position)] = struct{}{}
+	doc.Chars = append(doc.Chars[:index], doc.Chars[index+1:]...)
+	return ch, true
 }
 
 func GeneratePositionBetween(pos1, pos2 []Identifier, siteId string) []Identifier {
@@ -81,6 +178,11 @@ func GeneratePositionBetween(pos1, pos2 []Identifier, siteId string) []Identifie
 
 		has1 := !greaterThanPos1 && level < len(pos1)
 		has2 := !lessThanPos2 && level < len(pos2)
+
+		if !has1 && !has2 {
+			newPos = append(newPos, Identifier{Digit: 1, SiteId: siteId})
+			return newPos
+		}
 
 		if !has1 && lessThanPos2 {
 			newPos = append(newPos, Identifier{Digit: 1, SiteId: siteId})

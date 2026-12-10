@@ -25,11 +25,12 @@ export function useWebSocket(localSiteId: string, roomId:string,displayName:stri
 
       heartbeatInterval = setInterval(() => {
         if (socket.readyState === WebSocket.OPEN) {
-          socket.send(JSON.stringify({
+          const heartbeat: SyncMessage = {
             type: 'heartbeat',
             senderId: localSiteId,
             displayName: displayName
-          }));
+          };
+          socket.send(JSON.stringify(heartbeat));
         }
       }, 5000);
     };

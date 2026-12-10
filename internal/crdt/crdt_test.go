@@ -130,3 +130,77 @@ func TestToStringUTF16SurrogatesAndNewlines(t *testing.T) {
 		t.Fatalf("ToString mismatch: got %q, want %q", got, want)
 	}
 }
+
+func TestToStringUnpairedSurrogates(t *testing.T) {
+	doc := &Document{}
+	doc.Insert(Char{Value: 0xD83D, Position: []Identifier{{Digit: 1, SiteId: "site-a"}}})
+	doc.Insert(Char{Value: 'x', Position: []Identifier{{Digit: 2, SiteId: "site-a"}}})
+	if got := doc.ToString(); got != "\uFFFDx" {
+		t.Fatalf("expected unpaired surrogate replacement + 'x', got %q", got)
+	}
+}
+
+func TestPositionKeyUTF16Parity(t *testing.T) {
+	pos := []Identifier{
+		{Digit: 1, SiteId: "u🚀"},
+		{Digit: 0, SiteId: "a:b|c"},
+	}
+	want := "1@3:u🚀|0@5:a:b|c"
+	if got := PositionKey(pos); got != want {
+		t.Fatalf("PositionKey mismatch: got %q, want %q", got, want)
+	}
+}
+
+func TestGeneratePositionBetweenEqualAndInvertedBounds(t *testing.T) {
+	p1 := []Identifier{{Digit: 2, SiteId: "site-b"}}
+	p2 := []Identifier{{Digit: 1, SiteId: "site-a"}}
+
+	if got := GeneratePositionBetween(p1, p1, "site-c"); len(got) == 0 {
+		t.Fatalf("expected non-empty position for equal bounds")
+	}
+	if got := GeneratePositionBetween(p1, p2, "site-c"); len(got) == 0 {
+		t.Fatalf("expected non-empty position for inverted bounds")
+	}
+}
+
+func TestHydrateUnsortedAndDuplicateSnapshot(t *testing.T) {
+	doc := &Document{}
+	c2 := Char{Value: 'b', Position: []Identifier{{Digit: 2, SiteId: "site-a:1"}}}
+	c1 := Char{Value: 'a', Position: []Identifier{{Digit: 1, SiteId: "site-a:0"}}}
+	c1Dup := Char{Value: 'x', Position: []Identifier{{Digit: 1, SiteId: "site-a:0"}}}
+
+	doc.Hydrate([]Char{c2, c1, c1Dup})
+	if doc.ToString() != "ab" || len(doc.Chars) != 2 {
+		t.Fatalf("Hydrate failed: got %q (len=%d)", doc.ToString(), len(doc.Chars))
+	}
+}
+
+func TestNewDocumentOpSeqHydrationAndGapReinsertion(t *testing.T) {
+	snapshot := []Char{
+		{Value: 'h', Position: []Identifier{{Digit: 1, SiteId: "site-a:0"}}},
+		{Value: 'i', Position: []Identifier{{Digit: 2, SiteId: "site-a:2"}}},
+	}
+
+	localDoc := NewDocument("site-a", snapshot)
+	peerDoc := NewDocument("site-b", snapshot)
+
+	deletedChar, ok := localDoc.LocalDelete(0)
+	if !ok {
+		t.Fatalf("expected LocalDelete(0) to succeed")
+	}
+	reinserted := localDoc.LocalInsert(0, 'H')
+
+	// Must advance past site-a:2 -> site-a:3 instead of colliding with site-a:0 tombstone
+	if reinserted.Position[0].SiteId != "site-a:3" {
+		t.Fatalf("expected opSeq to advance to site-a:3, got %q", reinserted.Position[0].SiteId)
+	}
+
+	// Out-of-order delivery to peer: insert arrives before delete
+	peerDoc.Insert(reinserted)
+	peerDoc.Delete(deletedChar)
+
+	if localDoc.ToString() != "Hi" || peerDoc.ToString() != "Hi" {
+		t.Fatalf("convergence failed: local=%q peer=%q", localDoc.ToString(), peerDoc.ToString())
+	}
+}
+

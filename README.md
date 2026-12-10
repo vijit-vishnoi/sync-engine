@@ -31,16 +31,80 @@ The architecture leverages **Conflict-Free Replicated Data Types (CRDTs)** to gu
 
 ## 🛠️ Architecture & Tech Stack
 
+### System Architecture
+
+```mermaid
+flowchart LR
+    subgraph Frontend["Frontend (/web - React + Monaco)"]
+        EditorArea["EditorArea.tsx (Monaco LF + 50ms Queue)"]
+        SyncOps["core/syncOps.ts (Change Parser & Coalescer)"]
+        CRDTEngine["core/engine.ts (CRDTEngine + Tombstones)"]
+        TSTypes["types/crdt.ts (CRDTChar & SyncMessage)"]
+        WSClient["hooks/useWebSocket.ts (WS Client & Heartbeat)"]
+
+        EditorArea <--> WSClient
+        EditorArea --> SyncOps
+        SyncOps --> CRDTEngine
+        CRDTEngine --> TSTypes
+        SyncOps --> TSTypes
+        WSClient --> TSTypes
+    end
+
+    subgraph Backend["Backend (/cmd, /internal - Go)"]
+        Main["cmd/server/main.go (Chi Router)"]
+        WSHandler["websocket/handler.go (Read & Write Pumps)"]
+        Upgrader["websocket/upgrader.go (Gorilla Upgrader)"]
+        RoomMgr["websocket/manager.go (RoomManager)"]
+        Hub["websocket/hub.go (Hub + 5s Ticker)"]
+        GoCRDT["crdt/crdt.go (Isomorphic CRDT + Tombstones)"]
+        ExecIface["executor/executor.go (CodeExecutor)"]
+        JDoodleExec["executor/jdoodle.go (JDoodle Adapter)"]
+
+        Main --> WSHandler
+        Main --> RoomMgr
+        Main --> ExecIface
+        WSHandler --> Upgrader
+        RoomMgr --> Hub
+        WSHandler <--> Hub
+        Hub --> GoCRDT
+        Hub --> ExecIface
+        JDoodleExec -.-> ExecIface
+    end
+
+    subgraph External["External Services"]
+        RedisPubSub["Upstash Redis: Pub/Sub (room:id)"]
+        RedisPresence["Upstash Redis: Presence (room_presence:id ZSET)"]
+        RedisLock["Upstash Redis: Distributed Lock (SETNX save_lock:id)"]
+        MongoDB["MongoDB Atlas (Document Snapshots)"]
+        JDoodleAPI["JDoodle API (Code Execution Sandbox)"]
+    end
+
+    WSClient <-->|"WebSocket JSON Sync"| WSHandler
+    Hub <-->|"Redis Pub/Sub"| RedisPubSub
+    Hub <-->|"Presence ZAdd / Prune / ZRange"| RedisPresence
+    Hub <-->|"Write-Behind Lock"| RedisLock
+    Hub <-->|"Load & 5s Upsert"| MongoDB
+    JDoodleExec <-->|"HTTPS POST"| JDoodleAPI
+
+    classDef frontend fill:#0f172a,stroke:#38bdf8,color:#f8fafc;
+    classDef backend fill:#0f172a,stroke:#34d399,color:#f8fafc;
+    classDef external fill:#3b1d2e,stroke:#f59e0b,stroke-dasharray:5 5,color:#fef3c7;
+
+    class EditorArea,SyncOps,CRDTEngine,TSTypes,WSClient frontend;
+    class Main,WSHandler,Upgrader,RoomMgr,Hub,GoCRDT,ExecIface,JDoodleExec backend;
+    class RedisPubSub,RedisPresence,RedisLock,MongoDB,JDoodleAPI external;
+```
+
 ### Frontend (`/web`)
 - **Framework:** React (Vite)
-- **Editor Component:** Monaco Editor (VS Code Engine)
-- **State & Network:** Custom React Hooks for WebSocket management (`useWebSocket.ts`) and CRDT calculations.
+- **Editor Component:** Monaco Editor (VS Code Engine, LF normalized)
+- **State & Network:** Isomorphic CRDT (`core/engine.ts`), causal operation batching (`core/syncOps.ts`), and WebSocket lifecycle (`hooks/useWebSocket.ts`).
 - **Deployment:** Vercel (`vercel.json` configured for optimal routing).
 
 ### Backend (`/cmd`, `/internal`)
 - **Core Server:** Go (Golang)
 - **Concurrency:** Native goroutines and channels for non-blocking message broadcasting.
-- **Message Broker:** Upstash Redis (Pub/Sub) for horizontally scalable room communication.
+- **Message Broker:** Upstash Redis (Pub/Sub room fan-out, sorted-set presence, and `SETNX` write-behind locks).
 - **Database:** MongoDB Atlas (persistent document storage).
 
 ---
@@ -56,24 +120,31 @@ SYNC-ENGINE/
 │       └── main.go              # Go application entry point
 ├── internal/
 │   ├── crdt/
-│   │   └── crdt.go              # Conflict-Free Replicated Data Type math & logic
+│   │   ├── crdt.go              # Conflict-Free Replicated Data Type math & tombstones
+│   │   └── crdt_test.go         # Go CRDT parity, tombstone, and hydration unit tests
 │   ├── executor/
 │   │   ├── executor.go          # Interface for code execution
 │   │   └── jdoodle.go           # JDoodle API adapter
 │   └── websocket/
 │       ├── handler.go           # HTTP to WebSocket upgrade logic
-│       ├── hub.go               # Room state, Redis Pub/Sub, and Mongo auto-save
-│       ├── manager.go           # Multi-room coordination
+│       ├── hub.go               # Room state, Redis Pub/Sub, presence, and Mongo auto-save
+│       ├── hub_test.go          # Wire serialization and presence parsing unit tests
+│       ├── manager.go           # Multi-room coordination & shared Redis client
 │       └── upgrader.go          # Gorilla WebSocket configuration
 ├── web/                         # React Frontend Application
 │   ├── src/
-│   │   ├── core/                # Frontend CRDT Engine implementation
+│   │   ├── core/
+│   │   │   ├── engine.ts        # Frontend CRDTEngine & tombstone tracking
+│   │   │   └── syncOps.ts       # Monaco change processing & 50ms causal coalescing
 │   │   ├── hooks/
-│   │   │   └── useWebSocket.ts  # Client-side buffering & batching logic
+│   │   │   └── useWebSocket.ts  # WebSocket lifecycle, heartbeat, and echo filtering
 │   │   ├── types/
 │   │   │   └── crdt.ts          # Shared TypeScript interfaces
-│   │   ├── EditorArea.tsx       # Monaco Editor wrapper and UI
+│   │   ├── EditorArea.tsx       # Monaco Editor wrapper, 50ms batching, and dev invariant check
 │   │   └── ...
+│   ├── tests/
+│   │   └── crdt.test.ts         # Frontend CRDT parity, convergence, and batching tests
+│   ├── tsconfig.test.json       # TypeScript configuration for unit tests
 │   ├── vercel.json              # Vercel deployment configuration
 │   └── vite.config.ts           # Vite bundler configuration
 ├── go.mod / go.sum              # Go dependencies

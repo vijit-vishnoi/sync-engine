@@ -38,6 +38,11 @@ function generatePositionBetween(
 		const has1 = !greaterThanPos1 && level < pos1.length;
 		const has2 = !lessThanPos2 && level < pos2.length;
 
+		if (!has1 && !has2) {
+			newPos.push({ digit: 1, siteId });
+			return newPos;
+		}
+
 		if (!has1 && lessThanPos2) {
 			newPos.push({ digit: 1, siteId });
 			return newPos;
@@ -117,7 +122,23 @@ class CRDTEngine {
 		return left;
 	}
 
+	private advanceOpSeqForPosition(pos: Identifier[]): void {
+		if (!this.siteId) return;
+		const prefix = `${this.siteId}:`;
+		for (const id of pos) {
+			if (!id.siteId.startsWith(prefix)) continue;
+			const suffix = id.siteId.slice(prefix.length);
+			if (!/^(0|[1-9]\d*)$/.test(suffix)) continue;
+			const seq = Number(suffix);
+			if (Number.isSafeInteger(seq) && seq + 1 > this.opSeq) {
+				this.opSeq = seq + 1;
+			}
+		}
+	}
+
 	remoteInsert(char: CRDTChar): number {
+		this.advanceOpSeqForPosition(char.position);
+
 		const key = positionKey(char.position);
 		if (this.deletedPositions.has(key)) {
 			return -1;
@@ -147,8 +168,16 @@ class CRDTEngine {
 		const safeIndex = Math.max(0, Math.min(index, this.document.length));
 		const pos1 = safeIndex - 1 >= 0 ? this.document[safeIndex - 1].position : [];
 		const pos2 = safeIndex < this.document.length ? this.document[safeIndex].position : [];
-		const opSiteId = `${this.siteId}:${this.opSeq++}`;
-		const newPos = generatePositionBetween(pos1, pos2, opSiteId);
+
+		let newPos: Identifier[];
+		while (true) {
+			const opSiteId = `${this.siteId}:${this.opSeq++}`;
+			newPos = generatePositionBetween(pos1, pos2, opSiteId);
+			if (!this.deletedPositions.has(positionKey(newPos))) {
+				break;
+			}
+		}
+
 		const newChar: CRDTChar = {
 			value,
 			position: newPos,

@@ -1,7 +1,12 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 
-import { CRDTEngine, comparePosition, generatePositionBetween } from "../src/core/engine.ts";
+import {
+	CRDTEngine,
+	comparePosition,
+	generatePositionBetween,
+	positionKey,
+} from "../src/core/engine.ts";
 import {
 	applyMonacoChanges,
 	applyRemoteSyncMessage,
@@ -405,5 +410,74 @@ describe("CRDT Parity & Convergence", () => {
 		assert.equal(clients[0].editorText, clients[1].editorText);
 		assert.equal(clients[1].editorText, clients[2].editorText);
 		assert.ok(clients[0].editorText.length > 0);
+	});
+
+	it("advances opSeq on snapshot hydration so gap re-insertion never collides with tombstones", () => {
+		const snapshot = [
+			{ value: "h".charCodeAt(0), position: [{ digit: 1, siteId: "site-a:0" }] },
+			{ value: "i".charCodeAt(0), position: [{ digit: 2, siteId: "site-a:2" }] },
+		];
+
+		const local = new CRDTEngine("site-a", snapshot);
+		const peer = new CRDTEngine("site-b", snapshot);
+
+		const deleted = local.localDelete(0);
+		assert.ok(deleted);
+		const reinserted = local.localInsert(0, "H".charCodeAt(0));
+
+		assert.equal(reinserted.position[0].siteId, "site-a:3");
+
+		// Simulate out-of-order delivery where insert arrives at peer before delete
+		assert.notEqual(peer.remoteInsert(reinserted), -1);
+		assert.notEqual(peer.remoteDelete(deleted), -1);
+
+		assert.equal(local.toString(), "Hi");
+		assert.equal(peer.toString(), "Hi");
+	});
+
+	it("drops late out-of-order inserts for tombstoned positions directly", () => {
+		const engine = new CRDTEngine("site-b");
+		const ghostChar = {
+			value: "x".charCodeAt(0),
+			position: [{ digit: 1, siteId: "site-a:0" }],
+		};
+
+		// Delete arrives before insert
+		assert.equal(engine.remoteDelete(ghostChar), -1);
+		assert.equal(engine.remoteInsert(ghostChar), -1);
+		assert.deepEqual(
+			applyRemoteSyncMessage(
+				engine,
+				{ type: "insert", char: ghostChar, senderId: "site-a" },
+				"site-b"
+			),
+			[]
+		);
+		assert.equal(engine.toString(), "");
+	});
+
+	it("maintains positionKey UTF-16 parity, symmetric tie-breaking, and degenerate bounds safety", () => {
+		assert.equal(
+			positionKey([
+				{ digit: 1, siteId: "u🚀" },
+				{ digit: 0, siteId: "a:b|c" },
+			]),
+			"1@3:u🚀|0@5:a:b|c"
+		);
+
+		const p1 = [{ digit: 2, siteId: "site-b" }];
+		const p2 = [{ digit: 1, siteId: "site-a" }];
+		assert.ok(generatePositionBetween(p1, p1, "site-c").length > 0);
+		assert.ok(generatePositionBetween(p1, p2, "site-c").length > 0);
+
+		// Symmetric tie-breaking regardless of siteId lexicographical direction
+		const e1 = new CRDTEngine("alpha");
+		const e2 = new CRDTEngine("omega");
+		const cAlpha = e1.localInsert(0, "A".charCodeAt(0));
+		const cOmega = e2.localInsert(0, "Z".charCodeAt(0));
+		e1.remoteInsert(cOmega);
+		e2.remoteInsert(cAlpha);
+		assert.equal(e1.toString(), "AZ");
+		assert.equal(e2.toString(), "AZ");
 	});
 });
